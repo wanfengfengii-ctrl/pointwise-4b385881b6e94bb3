@@ -109,10 +109,14 @@ def _route(connection, method, path, query, form):
             return learner_pages.submit_hint_form(connection, entity_id(practice_id), form)
         case 'POST', ['practice', practice_id, 'answer']:
             return learner_pages.submit_answer_form(connection, entity_id(practice_id), form)
+        case 'POST', ['practice', practice_id, 'grade']:
+            return learner_pages.submit_grade_form(connection, entity_id(practice_id), form)
         case 'GET', ['reviews']:
             return review_pages.show_review(connection, entity_id(query.get('practice_id', '')))
         case 'GET', ['reviews', practice_id]:
             return review_pages.show_review(connection, entity_id(practice_id))
+        case 'POST', ['reviews', practice_id, 'retake']:
+            return review_pages.submit_retake_form(connection, entity_id(practice_id), form)
         case _:
             return error_page(404, '找不到该页面。')
 
@@ -134,6 +138,25 @@ def dispatch_request(connection, method, target, form=None):
 
 def build_server(database, host='127.0.0.1', port=8000):
     initialize_workbench(database)
+    database_path = database
+
+    class _CountingStream:
+        """最内层写出流：在传输夹具包装之前装上，按真实抵达套接字的字节记账。"""
+
+        def __init__(self, stream):
+            object.__setattr__(self, '_stream', stream)
+            object.__setattr__(self, 'bytes_written', 0)
+
+        def __getattr__(self, name):
+            return getattr(object.__getattribute__(self, '_stream'), name)
+
+        def write(self, data):
+            stream = object.__getattribute__(self, '_stream')
+            written = stream.write(data)
+            object.__setattr__(
+                self, 'bytes_written', object.__getattribute__(self, 'bytes_written') + written,
+            )
+            return written
 
     class Handler(BaseHTTPRequestHandler):
         def _send(self, response):
@@ -145,15 +168,44 @@ def build_server(database, host='127.0.0.1', port=8000):
             self.end_headers()
             self.wfile.write(body)
 
+        def _record_delivery(self, delivery_id, outcome):
+            try:
+                with closing(open_database(database_path)) as connection:
+                    with write_transaction(connection):
+                        from practice.deliveries import finalize_delivery
+                        finalize_delivery(connection, delivery_id, outcome)
+            except (OSError, sqlite3.Error) as error:
+                self.log_error('Delivery finalization failed (%s)', type(error).__name__)
+
         def _page(self, method, form=None):
             learner = self.path.startswith('/practice/')
+            delivery_id = None
+            counter = None
             try:
-                with closing(open_database(database)) as connection:
+                with closing(open_database(database_path)) as connection:
                     response = dispatch_request(connection, method, self.path, form)
+                delivery_id = response.delivery_id
+                if delivery_id is not None:
+                    counter = _CountingStream(self.wfile)
+                    self.wfile = counter
+                try:
+                    self._send(response)
+                except OSError as error:
+                    # 正文写出中断：已送出正文则写出不明，未送出则按已断开处理，二者都不重发判据。
+                    if delivery_id is not None:
+                        sent = object.__getattribute__(counter, 'bytes_written')
+                        outcome = 'uncertain' if sent > 0 else 'aborted'
+                        self._record_delivery(delivery_id, outcome)
+                    self.log_error('Response delivery failed (%s)', type(error).__name__)
+                    return
             except (sqlite3.Error, RuntimeError) as error:
                 self.log_error('Workbench operation failed (%s)', type(error).__name__)
                 response = error_page(500, '本次办理未完成，请重试。', teacher=not learner)
-            self._send(response)
+                self._send(response)
+                return
+            if delivery_id is not None:
+                sent = object.__getattribute__(counter, 'bytes_written')
+                self._record_delivery(delivery_id, 'written' if sent else 'aborted')
 
         def do_GET(self):
             self._page('GET')

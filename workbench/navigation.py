@@ -8,6 +8,7 @@ class PageResponse:
     status: int
     body: str
     content_type: str = 'text/html; charset=utf-8'
+    delivery_id: int | None = None
 
 
 def escape_text(value):

@@ -5,7 +5,7 @@ from editions.fact_checks import FactClaim
 from editions.proofs import IncompleteDraft, UnknownDraft, build_proof
 from editions.release import release_lesson
 from editions.snapshots import get_release, list_release_choices
-from practice.opening import CandidateOutsideRelease, UnknownRelease, open_practice
+from practice.opening import CandidateOutsideRelease, InvalidPracticeMode, UnknownRelease, open_practice, parse_practice_mode
 from specimens.catalog import InvalidSpecimen, get_specimen, list_specimens, valid_code
 from specimens.forms import MEASUREMENT_FIELDS, measurement_form_values, measurement_summary, parse_measurement_form
 from specimens.measurements import InvalidMeasurement
@@ -266,7 +266,7 @@ def submit_release(connection, lesson_id, form):
     return _render_release(release, 201)
 
 
-def show_open_form(connection, release_id=None, *, specimen_id='', error=None, status=200):
+def show_open_form(connection, release_id=None, *, specimen_id='', blind=False, error=None, status=200):
     selected_release = get_release(connection, release_id) if release_id else None
     options = ['<option value="">选择发行版</option>']
     for number, title in list_release_choices(connection):
@@ -276,11 +276,15 @@ def show_open_form(connection, release_id=None, *, specimen_id='', error=None, s
     if selected_release is not None:
         ids = '、'.join(candidate.specimen_id for candidate in selected_release.candidates)
         candidate_note = f'<p>该版候选：{escape_text(ids)}</p>'
+    blind_checkbox = (
+        '<label class="choice"><input type="checkbox" name="mode" value="blind-retake"'
+        f'{" checked" if blind else ""}> 开启盲补答模式（每场只可补答一次，判据须显式领取）</label>'
+    )
     return render_page('教师开练', (
         f'{_notice(error)}<section><form method="post" action="/practice">'
         f'<label>发行版<select name="release_id" required>{"".join(options)}</select></label>'
         f'{candidate_note}{_input("specimen_id", "桌上的试件号", specimen_id)}'
-        '<button>登记练习</button></form></section>'
+        f'{blind_checkbox}<button>登记练习</button></form></section>'
     ), status)
 
 
@@ -288,7 +292,10 @@ def submit_open_practice(connection, form):
     release_id = entity_id(form.get('release_id', ''))
     specimen_id = form.get('specimen_id', '').strip()
     try:
-        session = open_practice(connection, release_id, specimen_id)
+        mode = parse_practice_mode(form.get('mode'))
+        session = open_practice(connection, release_id, specimen_id, mode)
+    except InvalidPracticeMode as error:
+        return show_open_form(connection, release_id, specimen_id=specimen_id, error=error, status=422)
     except UnknownRelease as error:
         return show_open_form(connection, release_id, specimen_id=specimen_id, error=error, status=404)
     except CandidateOutsideRelease as error:
@@ -296,8 +303,12 @@ def submit_open_practice(connection, form):
         if specimen_id and get_specimen(connection, specimen_id) is None:
             detail += ' 目录中也没有该编号。'
         return show_open_form(connection, release_id, specimen_id=specimen_id, error=detail, status=422)
+    mode_line = (
+        definition_list((('practice-mode', '练习模式', '盲补答'),)) if mode == 'blind-retake' else ''
+    )
     return render_page('练习已登记', (
         definition_list((('practice-id', '练习号', session.id), ('release-id', '原发行', session.release_id)))
+        + mode_line
         + f'<p><a id="learner-link" class="button" href="{practice_page_url(session.id)}">打开学员页</a> '
         f'<a href="{review_page_url(session.id)}">教师复盘</a></p>'
     ), 201)
